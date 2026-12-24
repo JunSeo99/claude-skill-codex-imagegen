@@ -867,11 +867,23 @@ class RepositoryTests(unittest.TestCase):
         ):
             self.assertNotIn(phrase, repository_text)
 
+    def test_bundle_leaves_out_hidden_files(self) -> None:
+        package = load_module("package_skill", ROOT / "scripts" / "package_skill.py")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir)
+            (source / "references" / ".cache").mkdir(parents=True)
+            for name in ("SKILL.md", ".DS_Store", "references/editing.md", "references/.DS_Store", "references/.cache/x.md"):
+                (source / name).write_text("x")
+            with mock.patch.object(package, "SOURCE", source):
+                names = [path.relative_to(source).as_posix() for path in package.source_files()]
+        self.assertEqual(names, ["SKILL.md", "references/editing.md"])
+
     def test_bundle_matches_distributed_skill(self) -> None:
         expected = {
             path.relative_to(SKILL).as_posix(): path.read_bytes()
             for path in SKILL.rglob("*")
             if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+            and not any(part.startswith(".") for part in path.relative_to(SKILL).parts)
         }
         with zipfile.ZipFile(BUNDLE_PATH) as bundle:
             actual = {

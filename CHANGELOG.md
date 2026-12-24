@@ -10,6 +10,7 @@ All notable changes to this project are documented here. The project follows [Se
 - An attached picture is never reported as the new result, also when it came from an earlier session under `generated_images/`.
 - More than five source pictures are refused before Codex is called. The limit was 16, but Codex's image tool takes five.
 - `codex_status.py` no longer reports a missing login or relay model when Codex prints a harmless warning.
+- `package_skill.py` leaves hidden files such as Finder's `.DS_Store` out of the bundle.
 
 ## [1.1.0] - 2026-11-09
 
