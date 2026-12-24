@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import tempfile
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_INPUT_IMAGES = 5  # Codex's image tool refuses more (MAX_EDIT_IMAGES in its source, 0.164.0 and 0.180.0)
 MAX_ERROR_MESSAGE_CHARS = 300
 RELAY_INSTRUCTIONS = (
     "You are an image-generation relay. The user supplies a finished image brief. "
@@ -142,8 +144,8 @@ def read_prompt(path_text: str) -> str:
 
 
 def resolve_images(path_texts: list[str]) -> list[Path]:
-    if len(path_texts) > 16:
-        fail("at most 16 input images may be attached")
+    if len(path_texts) > MAX_INPUT_IMAGES:
+        fail(f"at most {MAX_INPUT_IMAGES} input images may be attached")
     images: list[Path] = []
     for path_text in path_texts:
         unresolved = Path(path_text).expanduser()
@@ -349,8 +351,16 @@ def main() -> None:
             "--color",
             "never",
         ]
-        for image in images:
-            command.extend(["--image", str(image)])
+        # Codex splits `--image` at commas and goes on without a picture it cannot read, so it
+        # gets copies under plain names.
+        if images and "," in temp_dir:
+            fail(f"the temporary folder must not have a comma in its path; set TMPDIR: {temp_dir}")
+        copies = []
+        for number, image in enumerate(images, 1):
+            copy = temp_root / f"image-{number}{image.suffix.lower()}"
+            shutil.copyfile(image, copy)
+            copies.append(copy)
+            command.extend(["--image", str(copy)])
         # `--image` is variadic, so `--` keeps the trailing `-` (read the prompt from stdin)
         # from being consumed as another image path.
         command.extend(["--", "-"])
@@ -402,6 +412,9 @@ def main() -> None:
                 fail("codex did not write the structured result file")
             result_text = last_message.read_text(encoding="utf-8", errors="strict")
             generated_paths = extract_generated_paths(result_text, generated_root)
+            # An attached picture is never the result, whichever copy of it the relay names.
+            if any(filecmp.cmp(path, copy, shallow=False) for path in generated_paths for copy in copies):
+                generated_paths = []
 
     if not generated_paths:
         fail(

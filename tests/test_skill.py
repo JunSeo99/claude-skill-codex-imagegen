@@ -249,7 +249,6 @@ class LauncherBoundaryTests(unittest.TestCase):
 
         command, options = codex.commands[0], codex.options[0]
         work = Path(command[command.index("--cd") + 1])
-        attached = command[command.index("--image") + 1]
         self.assertEqual(command, [
             "codex", "exec",
             "-m", "gpt-6-luna",
@@ -279,7 +278,7 @@ class LauncherBoundaryTests(unittest.TestCase):
             "--output-schema", str(work / "output-schema.json"),
             "--output-last-message", str(work / "last-message.json"),
             "--color", "never",
-            "--image", attached,
+            "--image", str(work / "image-1.png"),
             "--", "-",
         ])
         self.assertEqual(options["env"], environment)
@@ -291,6 +290,119 @@ class LauncherBoundaryTests(unittest.TestCase):
         self.assertEqual(codex.prompts, ["One cup."])
         self.assertEqual(files["instructions"], RUNNER.RELAY_INSTRUCTIONS)
         self.assertEqual(json.loads(files["schema"]), RUNNER.OUTPUT_SCHEMA)
+
+    def run_launcher_with_pictures(self, root: Path, pictures: list[Path], reply) -> tuple[FakeCodex, str]:
+        """Run the launcher on these pictures and return the fake Codex and stdout."""
+        prompt = root / "brief.txt"
+        prompt.write_text("Make the cup green.", encoding="utf-8")
+        argv = ["runner", "--prompt-file", str(prompt)]
+        for picture in pictures:
+            argv += ["--image", str(picture)]
+        codex = FakeCodex(reply)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(root / "codex-home")}), \
+            mock.patch.object(sys, "argv", argv), \
+            mock.patch.object(RUNNER.shutil, "which", return_value="codex"), \
+            mock.patch.object(RUNNER.subprocess, "Popen", codex), \
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+            mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit):
+                RUNNER.main()
+        return codex, stdout.getvalue()
+
+    def test_attached_pictures_reach_codex_despite_commas_and_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            folder = root / "cup, green"
+            folder.mkdir()
+            contents = {
+                "base.png": TRANSPARENT_FIXTURE.read_bytes(),
+                "style, warm.JPG": b"\xff\xd8\xff" + b"jpeg",
+                "logo.webp": b"RIFF\0\0\0\0WEBP" + b"webp",
+            }
+            for name, data in contents.items():
+                (folder / name).write_bytes(data)
+            seen = []
+
+            def reply(command):
+                values = [value for flag, value in zip(command, command[1:]) if flag == "--image"]
+                # Codex splits each --image value at commas.
+                for path in (Path(part) for value in values for part in value.split(",")):
+                    seen.append((path.name, path.read_bytes() if path.is_file() else None))
+                return 1, ""
+
+            self.run_launcher_with_pictures(root, [folder / name for name in contents], reply)
+            self.assertEqual(seen, list(zip(["image-1.png", "image-2.jpg", "image-3.webp"], contents.values())))
+
+    def test_attached_copy_is_refused_when_the_temporary_folder_is_trusted(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            trusted = root / "codex-home" / "generated_images"
+            trusted.mkdir(parents=True)
+            picture = root / "base.png"
+            picture.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+
+            def reply(command):
+                Path(command[command.index("--output-last-message") + 1]).write_text(
+                    json.dumps({"generated_png_paths": [command[command.index("--image") + 1]]}), encoding="utf-8")
+                return 0, ""
+
+            with mock.patch.object(RUNNER.tempfile, "tempdir", str(trusted)):
+                codex, stdout = self.run_launcher_with_pictures(root, [picture], reply)
+            self.assertEqual(len(codex.commands), 1)
+            self.assertEqual(stdout, "")
+
+    def test_original_of_an_attached_picture_is_refused_as_the_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            original = root / "codex-home" / "generated_images" / "earlier-session" / "exec-1.png"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+            approved = root / "image-1.png"  # what image_project.py passes on instead of the original
+            approved.write_bytes(original.read_bytes())
+
+            def reply(command):  # the relay can know the original path from the brief
+                Path(command[command.index("--output-last-message") + 1]).write_text(
+                    json.dumps({"generated_png_paths": [str(original)]}), encoding="utf-8")
+                return 0, ""
+
+            for attached in (original, approved):
+                with self.subTest(attached=attached.name):
+                    _, stdout = self.run_launcher_with_pictures(root, [attached], reply)
+                    self.assertEqual(stdout, "")
+
+    def test_more_pictures_than_codex_takes_are_refused_before_the_call(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            picture = root / "base.png"
+            picture.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+            for count, calls in ((5, 1), (6, 0)):
+                codex, _ = self.run_launcher_with_pictures(root, [picture] * count, lambda command: (1, ""))
+                self.assertEqual(len(codex.commands), calls)
+
+    def test_attached_picture_is_never_returned_as_the_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            earlier = root / "codex-home" / "generated_images" / "earlier-session" / "exec-1.png"
+            earlier.parent.mkdir(parents=True)
+            earlier.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+
+            def reply(command):
+                attached = command[command.index("--image") + 1]
+                Path(command[command.index("--output-last-message") + 1]).write_text(
+                    json.dumps({"generated_png_paths": [attached]}), encoding="utf-8")
+                return 0, "session id: 00000000-0000-4000-8000-000000000001\n"
+
+            _, stdout = self.run_launcher_with_pictures(root, [earlier], reply)
+            self.assertEqual(stdout, "")
+
+    def test_temporary_folder_with_a_comma_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="a,b") as temp_dir:
+            root = Path(temp_dir).resolve()
+            picture = root / "base.png"
+            picture.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+            with mock.patch.object(RUNNER.tempfile, "tempdir", str(root)):
+                codex, _ = self.run_launcher_with_pictures(root, [picture], lambda command: (0, ""))
+            self.assertEqual(codex.commands, [])
 
     def test_session_directory_is_used_instead_of_model_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
