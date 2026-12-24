@@ -142,14 +142,14 @@ python3 -m unittest discover -s tests -v
 python3 scripts/package_skill.py --check
 ```
 
-30 tests cover the Codex status check, alpha solidify, `$imagegen` stripping, alpha decoding, environment isolation, structured-path validation,
+The tests cover the Codex status check, alpha solidify, `$imagegen` stripping, alpha decoding, the exact Codex command and environment, structured-path validation,
 disguised/symlink PNG rejection, minimal relay defaults, opt-in relay fallback,
 plan preflight, stable input hashes, interrupted batches, verified resume, gallery
 escaping, background dispatch, local status, and bounded concurrency.
 
 The detached-process integration test uses a local fake Codex executable: two
-delayed calls overlap, the launch returns before either finishes, and the detached
-worker writes both results. This test uses no network or subscription quota.
+gated calls must both start before either may finish, the launch returns while the
+gate is still closed, and the detached worker writes both results. This test uses no network or subscription quota.
 It supplements the real two-job smoke test above.
 
 The standard skill frontmatter validator passed. CI runs the suite and bundle

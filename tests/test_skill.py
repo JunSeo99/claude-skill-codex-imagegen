@@ -64,6 +64,41 @@ def write_rgba_png(path: Path, width: int, height: int, pixels: list[tuple[int, 
     )
 
 
+class FakeCodex:
+    """Stand in for `subprocess.Popen` and record exactly how the launcher starts Codex.
+
+    `reply` gets the command line while the launcher's temporary folder still exists.
+    """
+
+    pid = 0
+
+    def __init__(self, reply) -> None:
+        self.reply = reply
+        self.commands: list[list[str]] = []
+        self.options: list[dict] = []
+        self.prompts: list[str | None] = []
+
+    def __call__(self, command, **options) -> FakeCodex:
+        self.args = list(command)
+        self.commands.append(self.args)
+        self.options.append(options)
+        return self
+
+    def __enter__(self) -> FakeCodex:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        pass
+
+    def communicate(self, input=None, timeout=None) -> tuple[None, str]:
+        self.prompts.append(input)
+        self.returncode, stderr = self.reply(self.args)
+        return None, stderr
+
+    def poll(self) -> int:
+        return self.returncode
+
+
 class AlphaValidatorTests(unittest.TestCase):
     def test_live_end_to_end_fixture_keeps_real_alpha(self) -> None:
         metrics = ALPHA.inspect_alpha(TRANSPARENT_FIXTURE, require_transparent_corners=True)
@@ -123,6 +158,16 @@ class LauncherBoundaryTests(unittest.TestCase):
             environment = RUNNER.sanitized_environment()
         self.assertEqual(environment, {"HOME": "/tmp/home", "PATH": "/usr/bin"})
 
+    def test_environment_allowlist_holds_exactly_the_reviewed_names(self) -> None:
+        # A name such as CODEX_API_KEY could move the user from the subscription to API billing.
+        self.assertEqual(RUNNER.SAFE_ENV_NAMES, {
+            "CODEX_HOME", "COLORTERM", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "NO_COLOR", "PATH",
+            "SSL_CERT_DIR", "SSL_CERT_FILE", "TEMP", "TERM", "TMP", "TMPDIR", "USER",
+            # Windows
+            "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATHEXT", "SYSTEMDRIVE",
+            "SYSTEMROOT", "USERNAME", "USERPROFILE", "WINDIR",
+        })
+
     def test_environment_keeps_windows_variables_a_child_process_needs(self) -> None:
         needed = {
             "SYSTEMROOT": r"C:\Windows",
@@ -142,16 +187,16 @@ class LauncherBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             prompt = Path(temp_dir) / "brief.txt"
             prompt.write_text("$imagegen\nUne tasse \u00e9l\u00e9gante.", encoding="utf-8")
-            failure = subprocess.CompletedProcess([], 1, stderr="boom")
+            codex = FakeCodex(lambda command: (1, "boom"))
             with mock.patch.object(sys, "argv", ["runner", "--prompt-file", str(prompt)]), \
                 mock.patch.object(RUNNER.shutil, "which", return_value="codex"), \
-                mock.patch.object(RUNNER.subprocess, "run", return_value=failure) as run, \
+                mock.patch.object(RUNNER.subprocess, "Popen", codex), \
                 mock.patch("sys.stderr", new_callable=io.StringIO):
                 with self.assertRaises(SystemExit):
                     RUNNER.main()
-            self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
-            self.assertEqual(run.call_args.kwargs["errors"], "replace")
-            self.assertEqual(run.call_args.kwargs["input"], "Une tasse \u00e9l\u00e9gante.")
+            self.assertEqual(codex.options[0]["encoding"], "utf-8")
+            self.assertEqual(codex.options[0]["errors"], "replace")
+            self.assertEqual(codex.prompts, ["Une tasse \u00e9l\u00e9gante."])
 
     def test_structured_paths_must_stay_inside_generated_root(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -176,25 +221,76 @@ class LauncherBoundaryTests(unittest.TestCase):
             duplicate = json.dumps({"generated_png_paths": [str(trusted), str(trusted)]})
             self.assertEqual(RUNNER.extract_generated_paths(duplicate, root.resolve()), [])
 
-    def test_launcher_disables_non_image_capabilities(self) -> None:
-        source = RUNNER_PATH.read_text(encoding="utf-8")
-        for required in (
-            '"--ignore-user-config"',
-            '"--ignore-rules"',
-            '"read-only"',
-            '"shell_tool"',
-            '"unified_exec"',
-            '"hooks"',
-            '"plugins"',
-            '"apps"',
-            '"browser_use"',
-            '"computer_use"',
-            '"multi_agent"',
-            '"--output-schema"',
-            '["--", "-"]',
-        ):
-            self.assertIn(required, source)
-        self.assertNotIn("shell" + "=True", source)
+    def test_launcher_starts_codex_with_exactly_the_isolated_command(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            prompt = root / "brief.txt"
+            prompt.write_text("One cup.", encoding="utf-8")
+            source = root / "source.png"
+            source.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+            files: dict[str, str] = {}
+
+            def reply(command):
+                files["instructions"] = (Path(command[command.index("--cd") + 1]) / "relay.txt").read_text(encoding="utf-8")
+                files["schema"] = Path(command[command.index("--output-schema") + 1]).read_text(encoding="utf-8")
+                return 1, ""
+
+            codex = FakeCodex(reply)
+            environment = {name: temp_dir for name in RUNNER.SAFE_ENV_NAMES}
+            forbidden = {"OPENAI_" + "API_KEY": "must-not-pass", "PROJECT_ACCESS_TOKEN": "must-not-pass", "PYTHONPATH": "x"}
+            argv = ["runner", "--prompt-file", str(prompt), "--image", str(source)]
+            with mock.patch.dict(os.environ, {**environment, **forbidden}, clear=True), \
+                mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(RUNNER.shutil, "which", return_value="codex"), \
+                mock.patch.object(RUNNER.subprocess, "Popen", codex), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    RUNNER.main()
+
+        command, options = codex.commands[0], codex.options[0]
+        work = Path(command[command.index("--cd") + 1])
+        attached = command[command.index("--image") + 1]
+        self.assertEqual(command, [
+            "codex", "exec",
+            "-m", "gpt-6-luna",
+            "-c", 'model_reasoning_effort="none"',
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c", "model_instructions_file=" + json.dumps(str(work / "relay.txt")),
+            "-c", "skills.include_instructions=false",
+            "-c", "include_permissions_instructions=false",
+            "-c", "include_collaboration_mode_instructions=false",
+            "-c", 'web_search="disabled"',
+            "--enable", "skip_host_skill_discovery",
+            "--disable", "memories",
+            "--disable", "goals",
+            "--sandbox", "read-only",
+            "--disable", "shell_tool",
+            "--disable", "unified_exec",
+            "--disable", "hooks",
+            "--disable", "plugins",
+            "--disable", "apps",
+            "--disable", "browser_use",
+            "--disable", "computer_use",
+            "--disable", "multi_agent",
+            "--cd", str(work),
+            "--output-schema", str(work / "output-schema.json"),
+            "--output-last-message", str(work / "last-message.json"),
+            "--color", "never",
+            "--image", attached,
+            "--", "-",
+        ])
+        self.assertEqual(options["env"], environment)
+        self.assertEqual(Path(options["cwd"]), work)
+        self.assertNotEqual(work, root)
+        self.assertFalse(work.exists(), "the working folder is temporary")
+        self.assertFalse(options.get("shell"))
+        self.assertEqual(options["stdout"], subprocess.DEVNULL)
+        self.assertEqual(codex.prompts, ["One cup."])
+        self.assertEqual(files["instructions"], RUNNER.RELAY_INSTRUCTIONS)
+        self.assertEqual(json.loads(files["schema"]), RUNNER.OUTPUT_SCHEMA)
 
     def test_session_directory_is_used_instead_of_model_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -281,20 +377,18 @@ class LauncherBoundaryTests(unittest.TestCase):
             prompt_file = Path(temp_dir) / "brief.txt"
             prompt_file.write_text("$imagegen\nUse case: test\n", encoding="utf-8")
 
-            commands: list[list[str]] = []
-
-            def fake_run(command, **kwargs):
-                commands.append(list(command))
+            def reply(command):
                 if "-m" in command:
-                    return subprocess.CompletedProcess(
-                        command,
+                    return (
                         1,
-                        stderr='ERROR: {"error":{"message":"The \'gpt-old\' model is not supported when using Codex with a ChatGPT account."}}',
+                        'ERROR: {"error":{"message":"The \'gpt-old\' model is not supported when using Codex with a ChatGPT account."}}',
                     )
                 last_message = Path(command[command.index("--output-last-message") + 1])
                 last_message.write_text(json.dumps({"generated_png_paths": [str(trusted)]}), encoding="utf-8")
-                return subprocess.CompletedProcess(command, 0, stderr="")
+                return 0, ""
 
+            codex = FakeCodex(reply)
+            commands = codex.commands
             argv = [
                 "run_codex_imagegen.py",
                 "--prompt-file",
@@ -309,7 +403,7 @@ class LauncherBoundaryTests(unittest.TestCase):
             environment = {"CODEX_HOME": str(codex_home), "PATH": "/usr/bin", "HOME": temp_dir, "USERPROFILE": temp_dir}
             with mock.patch.dict(os.environ, environment, clear=True), \
                 mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/codex"), \
-                mock.patch.object(RUNNER.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(RUNNER.subprocess, "Popen", codex), \
                 mock.patch.object(sys, "argv", argv), \
                 mock.patch("sys.stdout") as stdout, \
                 mock.patch("sys.stderr") as stderr:
@@ -334,19 +428,19 @@ class LauncherBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             prompt = Path(temp_dir) / "brief.txt"
             prompt.write_text("$imagegen\nOne image of a cup.")
-            failure = subprocess.CompletedProcess([], 1, stderr='ERROR: {"error":{"message":"model is not supported"}}')
+            codex = FakeCodex(lambda command: (1, 'ERROR: {"error":{"message":"model is not supported"}}'))
             with mock.patch.object(sys, "argv", ["runner", "--prompt-file", str(prompt)]), \
                 mock.patch.object(RUNNER.shutil, "which", return_value="codex"), \
-                mock.patch.object(RUNNER.subprocess, "run", return_value=failure) as run, \
+                mock.patch.object(RUNNER.subprocess, "Popen", codex), \
                 mock.patch("sys.stderr", new_callable=io.StringIO):
                 with self.assertRaises(SystemExit):
                     RUNNER.main()
-            self.assertEqual(run.call_count, 1)
-            command = run.call_args.args[0]
+            self.assertEqual(len(codex.commands), 1)
+            command = codex.commands[0]
             self.assertEqual(command[command.index("-m") + 1], "gpt-6-luna")
             self.assertIn('model_reasoning_effort="none"', command)
             self.assertIn("skills.include_instructions=false", command)
-            self.assertEqual(run.call_args.kwargs["input"], "One image of a cup.")
+            self.assertEqual(codex.prompts, ["One image of a cup."])
             self.assertIn("include_permissions_instructions=false", command)
 
     def test_rejects_disguised_png_and_symlink(self) -> None:
@@ -541,7 +635,14 @@ class ProjectTests(unittest.TestCase):
 import json, os, pathlib, shutil, sys, time
 started = time.time()
 home = pathlib.Path(os.environ["CODEX_HOME"])
-time.sleep(2)
+(home / ("started-" + str(os.getpid()))).touch()
+# Finish only after the test releases the gate and both workers have started:
+# a serial run would wait here for a second worker that never starts and fail.
+limit = time.monotonic() + 60
+while not ((home / "release").exists() and len(list(home.glob("started-*"))) >= 2):
+    if time.monotonic() > limit:
+        sys.exit("gate timeout")
+    time.sleep(0.05)
 folder = home / "generated_images" / str(os.getpid())
 folder.mkdir(parents=True)
 image = folder / "image.png"
@@ -552,13 +653,14 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(j
             fake.chmod(0o755)
             out = root / "out"
             env = {**os.environ, "PATH": str(binary_dir) + os.pathsep + os.environ.get("PATH", ""), "CODEX_HOME": str(home)}
-            started = time.monotonic()
             launch = subprocess.run([sys.executable, str(SKILL / "scripts/image_project.py"), "--plan", str(plan),
-                "--out-dir", str(out), "--background", "--workers", "2"], env=env, capture_output=True, text=True, timeout=5)
+                "--out-dir", str(out), "--background", "--workers", "2"], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(launch.returncode, 0, launch.stderr)
-            self.assertLess(time.monotonic() - started, 2)
             self.assertEqual(json.loads(launch.stdout)["status"], "started")
-            deadline = time.monotonic() + 10
+            # The launcher returned while no job can have finished (the gate is still closed): it detached.
+            self.assertEqual(list(home.glob("*.json")), [])
+            (home / "release").touch()
+            deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 state = json.loads((out / "manifest.json").read_text())
                 if state["status"] in {"complete", "failed"}:
