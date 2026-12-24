@@ -426,25 +426,41 @@ class LauncherBoundaryTests(unittest.TestCase):
 
     def test_status_reports_ready_without_model_calls(self) -> None:
         status = load_module("codex_status", SKILL / "scripts" / "codex_status.py")
+        warning = "WARNING: a harmless notice\n"
+        # Codex writes the login state to stderr, where its warnings go too.
         replies = {
-            "--version": "codex-cli 0.164.0",
-            "login": "Logged in using ChatGPT",
-            "debug": json.dumps({"models": [{"slug": "gpt-6-luna"}]}),
+            "--version": ("codex-cli 0.164.0\n", ""),
+            "login": ("", "Logged in using ChatGPT\n"),
+            "debug": (json.dumps({"models": [{"slug": "gpt-6-luna"}]}), ""),
         }
-        calls = []
 
-        def fake_run(*args: str) -> str:
-            calls.append(args[1:])
-            return replies[args[1]]
+        def check(prefix: str, login: str) -> tuple[int, str]:
+            calls = []
 
-        with mock.patch.object(status.shutil, "which", return_value="codex"), \
-            mock.patch.object(status, "run", side_effect=fake_run), \
-            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            with self.assertRaises(SystemExit) as exit_info:
-                status.main()
-        self.assertEqual(exit_info.exception.code, 0)
-        self.assertIn("Ready: yes", stdout.getvalue())
-        self.assertNotIn("exec", [call[0] for call in calls])
+            def fake_run(command, **_options):
+                calls.append(command[1])
+                stdout, stderr = {**replies, "login": ("", login)}[command[1]]
+                return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr=prefix + stderr)
+
+            with mock.patch.object(status.shutil, "which", return_value="codex"), \
+                mock.patch.object(status.subprocess, "run", side_effect=fake_run), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                with self.assertRaises(SystemExit) as exit_info:
+                    status.main()
+            self.assertNotIn("exec", calls)
+            return exit_info.exception.code, stdout.getvalue()
+
+        for prefix in ("", warning):
+            with self.subTest(prefix=prefix):
+                code, output = check(prefix, "Logged in using ChatGPT\n")
+                self.assertEqual(code, 0, output)
+                self.assertIn("Ready: yes", output)
+                self.assertIn("login: Logged in using ChatGPT", output)
+                self.assertIn("gpt-6-luna: available", output)
+                self.assertNotIn("harmless", output)
+        code, output = check(warning, "Not logged in\n")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL login", output)
 
     def test_relay_requests_native_transparency(self) -> None:
         self.assertIn("transparent_background=true", RUNNER.RELAY_INSTRUCTIONS)
