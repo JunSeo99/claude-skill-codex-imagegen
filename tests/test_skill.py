@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import binascii
+import contextlib
 import importlib.util
 import io
 import json
@@ -305,7 +306,7 @@ class LauncherBoundaryTests(unittest.TestCase):
             mock.patch.object(RUNNER.subprocess, "Popen", codex), \
             mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
             mock.patch("sys.stderr", new_callable=io.StringIO):
-            with self.assertRaises(SystemExit):
+            with contextlib.suppress(SystemExit):
                 RUNNER.main()
         return codex, stdout.getvalue()
 
@@ -369,6 +370,26 @@ class LauncherBoundaryTests(unittest.TestCase):
                 with self.subTest(attached=attached.name):
                     _, stdout = self.run_launcher_with_pictures(root, [attached], reply)
                     self.assertEqual(stdout, "")
+
+    def test_copy_of_an_attached_picture_in_the_session_folder_is_not_a_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            picture = root / "base.png"
+            picture.write_bytes(TRANSPARENT_FIXTURE.read_bytes())
+            session = root / "codex-home" / "generated_images" / "00000000-0000-4000-8000-000000000001"
+            session.mkdir(parents=True)
+            (session / "exec-1.png").write_bytes(picture.read_bytes())
+
+            def reply(_command):
+                return 0, f"session id: {session.name}\n"
+
+            _, stdout = self.run_launcher_with_pictures(root, [picture], reply)
+            self.assertEqual(stdout, "")
+            # A new picture next to the copy is still delivered, because it is already paid for.
+            made = session / "exec-2.png"
+            write_rgba_png(made, 2, 2, [(0, 0, 0, 255)] * 4)
+            _, stdout = self.run_launcher_with_pictures(root, [picture], reply)
+            self.assertEqual(stdout, f"{made}\n")
 
     def test_more_pictures_than_codex_takes_are_refused_before_the_call(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

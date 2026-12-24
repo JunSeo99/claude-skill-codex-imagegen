@@ -412,9 +412,9 @@ def main() -> None:
                 fail("codex did not write the structured result file")
             result_text = last_message.read_text(encoding="utf-8", errors="strict")
             generated_paths = extract_generated_paths(result_text, generated_root)
-            # An attached picture is never the result, whichever copy of it the relay names.
-            if any(filecmp.cmp(path, copy, shallow=False) for path in generated_paths for copy in copies):
-                generated_paths = []
+        # An attached picture is never the result, whichever copy of it the relay names or saves.
+        generated_paths = [path for path in generated_paths
+                           if not any(filecmp.cmp(path, copy, shallow=False) for copy in copies)]
 
     if not generated_paths:
         fail(
