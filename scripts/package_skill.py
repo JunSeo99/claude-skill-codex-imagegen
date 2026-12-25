@@ -22,6 +22,8 @@ def source_files() -> list[Path]:
         path
         for path in SOURCE.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        # Hidden files such as Finder's .DS_Store are not in git, so CI would build another bundle.
+        and not any(part.startswith(".") for part in path.relative_to(SOURCE).parts)
     )
 
 

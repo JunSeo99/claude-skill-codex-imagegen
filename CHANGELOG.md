@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Attached pictures are copied into the temporary folder as `image-1.png`, `image-2.jpg` and so on. Codex splits `--image` at commas and silently goes on without a picture it cannot find, so a comma in a path used to turn an edit into a new picture.
+- An attached picture is never reported as the new result, also when it came from an earlier session under `generated_images/` or when Codex saved a copy of it in its own folder.
+- More than five source pictures are refused before Codex is called. The limit was 16, but Codex's image tool takes five.
+- `codex_status.py` no longer reports a missing login or relay model when Codex prints a harmless warning.
+- `package_skill.py` leaves hidden files such as Finder's `.DS_Store` out of the bundle.
+
 ## [1.1.0] - 2026-11-09
 
 Windows joins macOS and Linux as a supported platform.

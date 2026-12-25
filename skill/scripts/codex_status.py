@@ -12,12 +12,13 @@ MINIMUM_VERSION = (0, 164, 0)
 RELAY_MODEL = "gpt-6-luna"
 
 
-def run(*args: str) -> str:
+def run(*args: str) -> tuple[str, str]:
+    """Return stdout alone, and stdout with stderr. Codex writes warnings and the login state to stderr."""
     try:
         completed = subprocess.run(args, capture_output=True, text=True, timeout=20, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return f"error: {error}"
-    return (completed.stdout + completed.stderr).strip()
+        return "", f"error: {error}"
+    return completed.stdout.strip(), f"{completed.stdout}\n{completed.stderr}".strip()
 
 
 def main() -> None:
@@ -27,7 +28,8 @@ def main() -> None:
         raise SystemExit(1)
     ok = True
 
-    version_text = run(codex, "--version")
+    stdout, output = run(codex, "--version")
+    version_text = stdout or output
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_text)
     version = tuple(int(part) for part in match.groups()) if match else None
     version_ok = version is not None and version >= MINIMUM_VERSION
@@ -35,13 +37,13 @@ def main() -> None:
     minimum = ".".join(map(str, MINIMUM_VERSION))
     print(f"{'OK  ' if version_ok else 'FAIL'} version: {version_text or 'unknown'} (minimum {minimum})")
 
-    login = run(codex, "login", "status")
-    login_ok = login.lower().startswith("logged in")
-    ok &= login_ok
-    print(f"{'OK  ' if login_ok else 'FAIL'} login: {login.splitlines()[0] if login else 'unknown'}")
+    lines = run(codex, "login", "status")[1].splitlines() or ["unknown"]
+    login = next((line for line in lines if line.lower().startswith("logged in")), None)
+    ok &= login is not None
+    print(f"{'OK  ' if login else 'FAIL'} login: {login or lines[-1]}")
 
     try:
-        models = {m.get("slug") for m in json.loads(run(codex, "debug", "models")).get("models", [])}
+        models = {m.get("slug") for m in json.loads(run(codex, "debug", "models")[0]).get("models", [])}
     except (json.JSONDecodeError, AttributeError):
         models = set()
     relay_ok = RELAY_MODEL in models

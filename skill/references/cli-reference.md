@@ -8,7 +8,7 @@ fallback. Minimum CLI 0.164.0; verified on 0.164.0 and 0.166.0 (latest stable on
 2026-11-05). Runtime/account availability can still vary.
 
 Briefs need no `$imagegen` line; the launcher strips it so Codex does not inject
-its own imagegen skill. Options: repeat `--image` for ordered PNG/JPEG/WebP references; `--timeout` defaults
+its own imagegen skill. Options: repeat `--image` for up to five ordered PNG/JPEG/WebP references; `--timeout` defaults
 to 300 seconds; `--stats` prints reported relay token usage when available.
 `--model` defaults to `gpt-6-luna`; `--reasoning-effort` defaults to `none`. Keep
 these defaults unless the account lacks the relay. `image_project.py` forwards the
